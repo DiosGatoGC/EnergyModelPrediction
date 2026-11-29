@@ -136,25 +136,48 @@ hito_selection = st.sidebar.radio(
 
 CUBE_PATH = ROOT / "reports" / "eda_outputs" / "resumen_distribuidora_ubigeo_tarifa_periodo.parquet"
 CHAMPION_MODEL_PATH = MODELS_DIR / "modelo_campeon_hito3.joblib"
-GEOJSON_PATH = ROOT / "metadata" / "geo" / "distritos_concesion.geojson"
+GEO_DIR = ROOT / "metadata" / "geo"
+GEOJSON_PATH = GEO_DIR / "distritos_concesion_lite.geojson"
+GEOJSON_FULL_PATH = GEO_DIR / "distritos_concesion.geojson"
+GEOJSON_PATHS = {
+    "Distrito": GEO_DIR / "distritos_concesion_lite.geojson",
+    "Provincia": GEO_DIR / "provincias_concesion.geojson",
+    "Departamento": GEO_DIR / "departamentos_concesion.geojson",
+}
 
 
 @st.cache_data
+def _load_geojson_cached(path_str: str, mtime: float) -> dict:
+    with Path(path_str).open(encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_geojson_concesion() -> tuple[dict, pd.DataFrame]:
-    with GEOJSON_PATH.open(encoding="utf-8") as f:
-        geo = json.load(f)
+    src_path = GEOJSON_PATH if GEOJSON_PATH.is_file() else GEOJSON_FULL_PATH
+    geo = _load_geojson_cached(str(src_path), src_path.stat().st_mtime)
     meta_rows = []
     for feat in geo.get("features", []):
         p = feat.get("properties", {})
         u = str(p.get("ubigeo", "")).strip().zfill(6)
         p["ubigeo"] = u
+        u_prov = str(p.get("ubigeo_provincia", u[:4])).strip().zfill(4)
+        u_dep = str(p.get("ubigeo_departamento", u[:2])).strip().zfill(2)
         meta_rows.append({
             "UBIGEO": u,
+            "UBIGEO_PROV": u_prov,
+            "UBIGEO_DEP": u_dep,
             "DISTRITO": p.get("nombre") or p.get("nombdist") or u,
             "PROVINCIA": p.get("nombre_provincia") or "",
             "DEPARTAMENTO": p.get("nombre_departamento") or "",
         })
     return geo, pd.DataFrame(meta_rows).drop_duplicates("UBIGEO")
+
+
+def load_geojson_level(level: str) -> dict:
+    path = GEOJSON_PATHS.get(level, GEOJSON_PATH)
+    if not path.is_file():
+        path = GEOJSON_PATH
+    return _load_geojson_cached(str(path), path.stat().st_mtime)
 
 
 def add_months_ym(ym: int, delta: int) -> int:
@@ -489,11 +512,13 @@ if is_product:
     ts_prod["Energia_GWh"] = ts_prod["consumo_total_mwh"] / 1e3
 
     fig_prod = go.Figure()
-    color_map = {"ENOSA": "#0284c7", "HIDRANDINA": "#16a34a"}
+    color_map = {"ENOSA": "#0ea5e9", "HIDRANDINA": "#22c55e"}
+    rec_color_map = {"ENOSA": "#38bdf8", "HIDRANDINA": "#4ade80"}
 
     for dist in sorted(ts_prod["DISTRIBUIDORA"].unique()):
         sub_d = ts_prod.loc[ts_prod["DISTRIBUIDORA"] == dist]
-        c_hex = color_map.get(dist, "#334155")
+        c_hex = color_map.get(dist, "#64748b")
+        c_rec = rec_color_map.get(dist, "#f59e0b")
 
         # 1. Serie Real Observada (línea sólida)
         orig_d = sub_d.loc[sub_d["TIPO"].isin(["Real", "Real (Anomalía Original)"])].sort_values("PERIODO")
@@ -524,13 +549,13 @@ if is_product:
             fig_prod.add_trace(go.Scatter(
                 x=clean_d["Periodo"], y=rec_y,
                 mode="lines", name=f"{dist} — Reconstrucción (Modelo)",
-                line={"color": "#f59e0b", "width": 2.4, "dash": "dot"},
+                line={"color": c_rec, "width": 2.4, "dash": "dot"},
                 connectgaps=False,
             ))
             fig_prod.add_trace(go.Scatter(
                 x=rec_only["Periodo"], y=rec_only["Energia_GWh"],
                 mode="markers", name=f"{dist} — Puntos Reconstruidos",
-                marker={"size": 8, "symbol": "diamond", "color": "#f59e0b"},
+                marker={"size": 8, "symbol": "diamond", "color": c_rec},
             ))
 
         # 3. Pronóstico Futuro (2026-09+)
@@ -565,18 +590,20 @@ if is_product:
         anom_view["Diferencia_GWh"] = anom_view["Reconstruido_GWh"] - anom_view["Real_Original_GWh"]
         st.dataframe(anom_view.round(3), width="stretch", hide_index=True)
 
-    # Mapa territorial (GeoJSON) — Pronóstico futuro
+    # Mapa territorial (GeoJSON) — Pronóstico futuro (en fragment para no re-ejecutar toda la app)
     if GEOJSON_PATH.is_file():
-        st.markdown("### Mapa de Pronóstico Futuro (GeoJSON)")
-        geo_data, geo_meta = load_geojson_concesion()
+        @st.fragment
+        def _render_forecast_map(filtered_df: pd.DataFrame) -> None:
+            st.markdown("### Mapa de Pronóstico Futuro (GeoJSON)")
+            _, geo_meta = load_geojson_concesion()
 
-        future_periods = sorted(
-            filtered.loc[filtered["TIPO"] == "Pronóstico Futuro", "PERIODO"].astype(int).unique().tolist()
-        )
-        if not future_periods:
-            st.info("No hay periodos futuros disponibles para los filtros seleccionados.")
-        else:
-            col_m1, col_m2 = st.columns([1, 1.4])
+            future_periods = sorted(
+                filtered_df.loc[filtered_df["TIPO"] == "Pronóstico Futuro", "PERIODO"].astype(int).unique().tolist()
+            )
+            if not future_periods:
+                st.info("No hay periodos futuros disponibles para los filtros seleccionados.")
+                return
+            col_m1, col_m2, col_m3 = st.columns([1, 1.1, 1.6])
             with col_m1:
                 selected_map_period = st.selectbox(
                     "Mes futuro a proyectar:",
@@ -585,150 +612,278 @@ if is_product:
                     format_func=lambda p: f"{str(p)[:4]}-{str(p)[4:]}",
                 )
             with col_m2:
+                geo_level = st.radio(
+                    "Nivel territorial:",
+                    ["Departamento", "Provincia", "Distrito"],
+                    index=1,
+                    horizontal=True,
+                )
+            with col_m3:
                 map_metric = st.radio(
                     "Métrica del mapa:",
                     ["Consumo proyectado (GWh)", "Variación vs mes anterior (%)", "Variación interanual YoY (%)"],
                     horizontal=True,
                 )
 
-            clean_all = filtered.loc[
-                filtered["TIPO"].isin(["Real", "Reconstruido (Anomalía)", "Reconstruido (Faltante)", "Pronóstico Futuro"])
+            level_cfg = {
+                "Departamento": {
+                    "id_col": "UBIGEO_DEP",
+                    "name_col": "DEPARTAMENTO",
+                    "featureidkey": "properties.ubigeo_departamento",
+                    "line_width": 0.8,
+                    "unit_label": "departamentos",
+                },
+                "Provincia": {
+                    "id_col": "UBIGEO_PROV",
+                    "name_col": "PROVINCIA",
+                    "featureidkey": "properties.ubigeo_provincia",
+                    "line_width": 0.6,
+                    "unit_label": "provincias",
+                },
+                "Distrito": {
+                    "id_col": "UBIGEO",
+                    "name_col": "DISTRITO",
+                    "featureidkey": "properties.ubigeo",
+                    "line_width": 0.35,
+                    "unit_label": "distritos",
+                },
+            }[geo_level]
+
+            geo_data = load_geojson_level(geo_level)
+            id_col = level_cfg["id_col"]
+            name_col = level_cfg["name_col"]
+
+            clean_all = filtered_df.loc[
+                filtered_df["TIPO"].isin(["Real", "Reconstruido (Anomalía)", "Reconstruido (Faltante)", "Pronóstico Futuro"])
             ].copy()
+            clean_all["UBIGEO"] = clean_all["UBIGEO"].astype(str).str.strip().str.zfill(6)
+            clean_all = clean_all.merge(
+                geo_meta[["UBIGEO", "UBIGEO_PROV", "UBIGEO_DEP", "DISTRITO", "PROVINCIA", "DEPARTAMENTO"]],
+                on="UBIGEO",
+                how="left",
+            )
+
             prev_period = add_months_ym(selected_map_period, -1)
             yoy_period = add_months_ym(selected_map_period, -12)
 
             curr_geo = (
                 clean_all.loc[clean_all["PERIODO"] == selected_map_period]
-                .groupby("UBIGEO", as_index=False)
-                .agg(consumo_mwh=("consumo_total_mwh", "sum"), DISTRIBUIDORA=("DISTRIBUIDORA", "first"))
+                .groupby(id_col, as_index=False)
+                .agg(
+                    consumo_mwh=("consumo_total_mwh", "sum"),
+                    DISTRIBUIDORA=("DISTRIBUIDORA", lambda s: " / ".join(sorted(set(s.dropna().astype(str))))),
+                )
             )
             prev_geo = (
                 clean_all.loc[clean_all["PERIODO"] == prev_period]
-                .groupby("UBIGEO", as_index=False)["consumo_total_mwh"]
+                .groupby(id_col, as_index=False)["consumo_total_mwh"]
                 .sum()
                 .rename(columns={"consumo_total_mwh": "prev_mwh"})
             )
             yoy_geo = (
                 clean_all.loc[clean_all["PERIODO"] == yoy_period]
-                .groupby("UBIGEO", as_index=False)["consumo_total_mwh"]
+                .groupby(id_col, as_index=False)["consumo_total_mwh"]
                 .sum()
                 .rename(columns={"consumo_total_mwh": "yoy_mwh"})
             )
 
-            agg_geo = curr_geo.merge(prev_geo, on="UBIGEO", how="left").merge(yoy_geo, on="UBIGEO", how="left")
-            agg_geo["UBIGEO"] = agg_geo["UBIGEO"].astype(str).str.strip().str.zfill(6)
+            agg_geo = curr_geo.merge(prev_geo, on=id_col, how="left").merge(yoy_geo, on=id_col, how="left")
             agg_geo["Energia_GWh"] = agg_geo["consumo_mwh"] / 1e3
             agg_geo["Var_MoM_pct"] = np.where(agg_geo["prev_mwh"] > 0, (agg_geo["consumo_mwh"] - agg_geo["prev_mwh"]) / agg_geo["prev_mwh"] * 100, np.nan)
             agg_geo["Var_YoY_pct"] = np.where(agg_geo["yoy_mwh"] > 0, (agg_geo["consumo_mwh"] - agg_geo["yoy_mwh"]) / agg_geo["yoy_mwh"] * 100, np.nan)
 
-            map_df = geo_meta.merge(agg_geo, on="UBIGEO", how="inner")
+            if geo_level == "Departamento":
+                level_meta = geo_meta[["UBIGEO_DEP", "DEPARTAMENTO"]].drop_duplicates("UBIGEO_DEP")
+            elif geo_level == "Provincia":
+                level_meta = geo_meta[["UBIGEO_PROV", "PROVINCIA", "DEPARTAMENTO"]].drop_duplicates("UBIGEO_PROV")
+            else:
+                level_meta = geo_meta[["UBIGEO", "DISTRITO", "PROVINCIA", "DEPARTAMENTO"]].drop_duplicates("UBIGEO")
+
+            map_df = level_meta.merge(agg_geo, on=id_col, how="inner")
+
+            def _fmt_energy(mwh: float) -> str:
+                if pd.isna(mwh):
+                    return "0.0 kWh"
+                if mwh >= 1000.0:
+                    return f"{mwh / 1e3:.3f} GWh"
+                if mwh >= 1.0:
+                    return f"{mwh:.2f} MWh ({mwh / 1e3:.3f} GWh)"
+                return f"{mwh * 1e3:.1f} kWh ({mwh:.3f} MWh)"
+
+            def _fmt_tick_mwh(mwh: float) -> str:
+                if mwh >= 1000.0:
+                    return f"{mwh / 1e3:.2g} GWh"
+                if mwh >= 1.0:
+                    return f"{mwh:.0f} MWh"
+                return f"{mwh * 1e3:.0f} kWh"
+
+            map_df["Energia_fmt"] = map_df["consumo_mwh"].apply(_fmt_energy)
 
             if map_metric == "Consumo proyectado (GWh)":
-                z_vals = np.log1p(map_df["Energia_GWh"].fillna(0.0))
-                max_gwh = float(map_df["Energia_GWh"].max()) if not map_df.empty else 1.0
-                cand_ticks = [0, 0.5, 1, 2, 5, 10, 20, 30, 50]
-                tick_gwh = [t for t in cand_ticks if t <= max(max_gwh * 1.05, 1.0)]
+                z_vals = np.log1p(map_df["consumo_mwh"].fillna(0.0).clip(lower=0.0))
+                zmin = float(z_vals.min()) if not z_vals.empty else 0.0
+                zmax = float(z_vals.max()) if not z_vals.empty else 1.0
+                if zmax <= zmin:
+                    zmax = zmin + 1.0
+                tick_vals = np.linspace(zmin, zmax, 6)
+                tick_mwh = np.expm1(tick_vals)
                 colorbar_cfg = dict(
-                    title="GWh",
+                    title="Consumo",
                     thickness=14,
-                    len=0.75,
-                    x=0.92,
-                    tickvals=np.log1p(tick_gwh).tolist(),
-                    ticktext=[f"{t:g}" for t in tick_gwh],
+                    len=0.78,
+                    x=0.98,
+                    tickvals=tick_vals.tolist(),
+                    ticktext=[_fmt_tick_mwh(v) for v in tick_mwh],
                 )
-                cscale = "YlOrRd"
-                zmin, zmax, zmid = None, None, None
-            elif map_metric == "Variación vs mes anterior (%)":
-                z_vals = map_df["Var_MoM_pct"].fillna(0.0).clip(-40, 40)
-                cscale = "RdBu_r"
-                colorbar_cfg = dict(title="Var % MoM", thickness=14, len=0.75, x=0.92)
-                zmin, zmax, zmid = -40, 40, 0
+                cscale = "RdYlGn_r"
+                zmid = None
+                rank_col, rank_label = "consumo_mwh", "Consumo (MWh)"
+                bar_range = None
             else:
-                z_vals = map_df["Var_YoY_pct"].fillna(0.0).clip(-40, 40)
-                cscale = "RdBu_r"
-                colorbar_cfg = dict(title="Var % YoY", thickness=14, len=0.75, x=0.92)
-                zmin, zmax, zmid = -40, 40, 0
+                var_col = "Var_MoM_pct" if map_metric == "Variación vs mes anterior (%)" else "Var_YoY_pct"
+                var_title = "Var % MoM" if var_col == "Var_MoM_pct" else "Var % YoY"
+                raw_var = map_df[var_col].replace([np.inf, -np.inf], np.nan)
+                valid_var = raw_var.dropna()
+                if valid_var.empty:
+                    zmin, zmax, zmid = -5.0, 5.0, 0.0
+                    cscale = "RdYlGn_r"
+                else:
+                    real_min = float(valid_var.min())
+                    real_max = float(valid_var.max())
+                    if real_min < 0.0 < real_max:
+                        if len(valid_var) <= 15:
+                            low, high = real_min, real_max
+                        else:
+                            low = float(np.nanpercentile(valid_var, 2))
+                            high = float(np.nanpercentile(valid_var, 98))
+                        m = max(abs(low), abs(high), 0.5)
+                        zmin, zmax, zmid = -m, m, 0.0
+                        cscale = "RdYlGn_r"
+                    elif real_max <= 0.0:
+                        low = real_min if len(valid_var) <= 15 else float(np.nanpercentile(valid_var, 5))
+                        high = real_max
+                        if abs(high - low) < 0.5:
+                            low = high - 0.5
+                        zmin, zmax, zmid = low, high, None
+                        cscale = [[0.0, "#14532d"], [0.5, "#22c55e"], [1.0, "#bbf7d0"]]
+                    else:
+                        low = real_min
+                        high = real_max if len(valid_var) <= 15 else float(np.nanpercentile(valid_var, 95))
+                        if abs(high - low) < 0.5:
+                            high = low + 0.5
+                        zmin, zmax, zmid = low, high, None
+                        cscale = "YlOrRd"
+
+                z_vals = raw_var.fillna(0.0).clip(zmin, zmax)
+                colorbar_cfg = dict(title=var_title, thickness=14, len=0.78, x=0.98)
+                rank_col, rank_label = var_col, var_title
+                bar_range = [zmin, zmax]
+
+            if geo_level == "Departamento":
+                sub_line = np.full(len(map_df), "Nivel Departamental", dtype=object)
+            elif geo_level == "Provincia":
+                sub_line = ("Dpto: " + map_df["DEPARTAMENTO"].astype(str)).to_numpy()
+            else:
+                sub_line = ("Prov: " + map_df["PROVINCIA"].astype(str) + " | Dpto: " + map_df["DEPARTAMENTO"].astype(str)).to_numpy()
 
             fig_map = go.Figure()
             if not map_df.empty:
                 fig_map.add_trace(go.Choropleth(
                     geojson=geo_data,
-                    locations=map_df["UBIGEO"],
+                    locations=map_df[id_col],
                     z=z_vals,
                     zmin=zmin,
                     zmax=zmax,
                     zmid=zmid,
-                    featureidkey="properties.ubigeo",
+                    featureidkey=level_cfg["featureidkey"],
                     colorscale=cscale,
-                    marker_line_color="#334155",
-                    marker_line_width=0.6,
+                    marker_line_color="#1e293b",
+                    marker_line_width=level_cfg["line_width"],
                     colorbar=colorbar_cfg,
                     customdata=np.stack([
-                        map_df["DISTRITO"],
-                        map_df["PROVINCIA"],
-                        map_df["DEPARTAMENTO"],
+                        map_df[name_col],
+                        sub_line,
                         map_df["DISTRIBUIDORA"],
-                        map_df["Energia_GWh"],
+                        map_df["Energia_fmt"],
                         map_df["Var_MoM_pct"].fillna(0.0),
                         map_df["Var_YoY_pct"].fillna(0.0),
                     ], axis=-1),
                     hovertemplate=(
                         "<b>%{customdata[0]}</b> (%{location})<br>"
-                        "Provincia: %{customdata[1]} | Dpto: %{customdata[2]}<br>"
-                        "Distribuidora: %{customdata[3]}<br>"
-                        "Pronóstico: <b>%{customdata[4]:.3f} GWh</b><br>"
-                        "Var vs mes anterior: <b>%{customdata[5]:+.2f}%</b><br>"
-                        "Var interanual (YoY): <b>%{customdata[6]:+.2f}%</b><extra></extra>"
+                        "%{customdata[1]}<br>"
+                        "Distribuidora: %{customdata[2]}<br>"
+                        "Pronóstico: <b>%{customdata[3]}</b><br>"
+                        "Var vs mes anterior: <b>%{customdata[4]:+.2f}%</b><br>"
+                        "Var interanual (YoY): <b>%{customdata[5]:+.2f}%</b><extra></extra>"
                     ),
                 ))
-            if selected_ubigeo != "Todos" and not map_df.empty:
-                fig_map.update_geos(
-                    visible=True,
-                    resolution=50,
-                    scope="south america",
-                    showcountries=True,
-                    countrycolor="#64748b",
-                    countrywidth=1.2,
-                    showcoastlines=True,
-                    coastlinecolor="#64748b",
-                    coastlinewidth=1.0,
-                    showland=True,
-                    landcolor="#0f172a",
-                    showocean=True,
-                    oceancolor="#020617",
-                    showlakes=False,
-                    fitbounds="locations",
-                    bgcolor="rgba(0,0,0,0)",
-                )
-            else:
-                fig_map.update_geos(
-                    visible=True,
-                    resolution=50,
-                    scope="south america",
-                    showcountries=True,
-                    countrycolor="#64748b",
-                    countrywidth=1.2,
-                    showcoastlines=True,
-                    coastlinecolor="#64748b",
-                    coastlinewidth=1.0,
-                    showland=True,
-                    landcolor="#0f172a",
-                    showocean=True,
-                    oceancolor="#020617",
-                    showlakes=False,
-                    lataxis_range=[-11.8, -2.5],
-                    lonaxis_range=[-83.5, -71.5],
-                    bgcolor="rgba(0,0,0,0)",
-                )
+            fig_map.update_geos(
+                visible=True,
+                resolution=110,
+                scope="south america",
+                projection_type="mercator",
+                showcountries=True,
+                countrycolor="#64748b",
+                countrywidth=1.0,
+                showcoastlines=True,
+                coastlinecolor="#64748b",
+                coastlinewidth=0.9,
+                showland=True,
+                landcolor="#0f172a",
+                showocean=True,
+                oceancolor="#020617",
+                showlakes=False,
+                fitbounds="locations" if not map_df.empty else None,
+                bgcolor="rgba(0,0,0,0)",
+            )
             p_label = f"{str(selected_map_period)[:4]}-{str(selected_map_period)[4:]}"
             fig_map.update_layout(
-                height=820,
-                margin=dict(l=0, r=0, t=40, b=0),
+                height=680,
+                margin=dict(l=0, r=0, t=42, b=0),
                 paper_bgcolor="rgba(0,0,0,0)",
                 plot_bgcolor="rgba(0,0,0,0)",
-                title=f"{map_metric} — {p_label} (Pronóstico Futuro) · {len(map_df)} distritos",
+                title=f"{map_metric} — {p_label} · {len(map_df)} {level_cfg['unit_label']}",
             )
-            st.plotly_chart(fig_map, width="stretch")
+
+            col_map, col_rank = st.columns([1.35, 1.0])
+            with col_map:
+                st.plotly_chart(fig_map, width="stretch")
+            with col_rank:
+                st.markdown(f"#### Top {geo_level}s — {p_label}")
+                if not map_df.empty:
+                    top_df = map_df.sort_values(rank_col, ascending=False).head(15).copy()
+                    bar_df = top_df.sort_values(rank_col, ascending=True)
+                    fig_bar = px.bar(
+                        bar_df,
+                        x=rank_col,
+                        y=name_col,
+                        orientation="h",
+                        color=rank_col,
+                        color_continuous_scale=cscale,
+                        range_color=bar_range,
+                        color_continuous_midpoint=zmid,
+                        labels={rank_col: rank_label, name_col: geo_level},
+                        height=380,
+                    )
+                    fig_bar.update_layout(
+                        coloraxis_showscale=False,
+                        margin=dict(l=0, r=10, t=10, b=10),
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(fig_bar, width="stretch")
+
+                    top_view = top_df[[name_col, "DISTRIBUIDORA", "Energia_fmt", "Var_MoM_pct", "Var_YoY_pct"]].rename(
+                        columns={"Energia_fmt": "Pronóstico"}
+                    )
+                    st.dataframe(
+                        top_view.round({"Var_MoM_pct": 2, "Var_YoY_pct": 2}),
+                        width="stretch",
+                        hide_index=True,
+                        height=250,
+                    )
+
+        _render_forecast_map(filtered)
 
     st.markdown("#### Resumen Mensual (Real vs Reconstruido vs Pronóstico Futuro)")
     pivot_prod = (
@@ -862,7 +1017,7 @@ elif is_hito3:
             y=hist_series["Consumo Real"],
             mode="lines+markers",
             name="Histórico (Train/Val)",
-            line={"color": "#4b5563", "width": 2.5},
+            line={"color": "#64748b", "width": 2.5},
             marker={"size": 5}
         ))
 
@@ -877,7 +1032,7 @@ elif is_hito3:
         y=y_real,
         mode="lines+markers",
         name="Consumo Real (TEST)",
-        line={"color": "#111827", "width": 3.5},
+        line={"color": "#22c55e", "width": 3.5},
         marker={"size": 7, "symbol": "circle"}
     ))
 
@@ -888,14 +1043,14 @@ elif is_hito3:
         y=y_champion,
         mode="lines+markers",
         name=f"{champion_family} (Campeón)",
-        line={"color": "#2563eb", "width": 3, "dash": "solid"},
+        line={"color": "#3b82f6", "width": 3, "dash": "solid"},
         marker={"size": 7, "symbol": "diamond"}
     ))
 
     for family, column, color, dash in [
-        ("LightGBM", "PRED_LIGHTGBM", "#10b981", "dot"),
-        ("XGBoost", "PRED_XGBOOST", "#8b5cf6", "dash"),
-        ("CatBoost", "PRED_CATBOOST", "#0ea5e9", "dashdot"),
+        ("LightGBM", "PRED_LIGHTGBM", "#14b8a6", "dot"),
+        ("XGBoost", "PRED_XGBOOST", "#a855f7", "dash"),
+        ("CatBoost", "PRED_CATBOOST", "#06b6d4", "dashdot"),
     ]:
         if family != champion_family and column in temporal.columns:
             y_model = [last_hist_val] + temporal[column].tolist() if not hist_series.empty else temporal[column].tolist()
@@ -968,10 +1123,10 @@ elif is_hito3:
             hover_data=["UBIGEO", "TARIFA"],
             opacity=0.45,
             labels={"x_plot": x_title, "y_plot": y_title},
-            color_discrete_map={"ENOSA": "#2563eb", "HIDRANDINA": "#16a34a"}
+            color_discrete_map={"ENOSA": "#0ea5e9", "HIDRANDINA": "#22c55e"}
         )
         lim = float(max(scatter_df["x_plot"].max(), scatter_df["y_plot"].max()))
-        fig_scatter.add_trace(go.Scatter(x=[0, lim], y=[0, lim], mode="lines", name="Ideal y = x", line={"color": "#dc2626", "dash": "dash"}))
+        fig_scatter.add_trace(go.Scatter(x=[0, lim], y=[0, lim], mode="lines", name="Ideal y = x", line={"color": "#ef4444", "dash": "dash"}))
         fig_scatter.update_layout(legend_title_text="")
         st.plotly_chart(fig_scatter, width="stretch")
 
